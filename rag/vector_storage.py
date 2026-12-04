@@ -46,7 +46,3 @@ def initialize_and_upsert_vector_store(recreate_index: bool = True):
         print(f"Upserted batch {i // batch_size + 1}: {len(batch)} records")
 
     return f"Successfully upserted {len(records)} records to Pinecone!"
-
-
-if __name__ == "__main__":
-    print(initialize_and_upsert_vector_store(recreate_index=True))
