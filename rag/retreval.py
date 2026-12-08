@@ -24,8 +24,6 @@ def vector_search(query_text: str, top_k: int = 3):
 
 def answer_question(question: str) -> str:
     """Answer a question using the three most relevant incident-log chunks."""
-    if not isinstance(question, str) or not question.strip():
-        raise ValueError("question must be a non-empty string")
 
     search_results = vector_search(question, top_k=3)
     context_chunks = []

@@ -1,0 +1,20 @@
+from fastapi import HTTPException, FastAPI
+from pydantic import BaseModel, Field
+from rag.retreval import answer_question
+
+app = FastAPI()
+
+class PromptSchema(BaseModel):
+    prompt: str = Field(..., min_length=1)
+
+@app.post("/")
+def handle_user_prompt(payload: PromptSchema):
+    if not payload.prompt.strip():
+        raise HTTPException(status_code=400, detail="prompt must be a non-empty string")
+    try:
+        search_result = answer_question(question=payload.prompt)
+        return {"response": search_result}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
