@@ -3,6 +3,7 @@ import os
 from pinecone import Pinecone
 from dotenv import load_dotenv
 from google import genai
+from langsmith import traceable
 
 load_dotenv()
 pc = Pinecone(api_key=os.environ.get("PINECONE_API_KEY"))
@@ -11,6 +12,7 @@ client = genai.Client(api_key=os.environ.get("GEMINI_API_KEY"))
 INDEX_NAME = "tracelens-index"
 NAMESPACE = "tracelens-namespace"
 
+@traceable(run_type="retriever", name="vector_search")
 def vector_search(query_text: str, top_k: int = 3):
     """Search the TraceLens Pinecone index for the most relevant log chunks."""
     index = pc.index(INDEX_NAME)
@@ -21,7 +23,7 @@ def vector_search(query_text: str, top_k: int = 3):
         inputs={"text": query_text},
     )
 
-
+@traceable(run_type="llm", name="answer_question")
 def answer_question(question: str) -> str:
     search_results = vector_search(question, top_k=3)
     context_chunks = []
