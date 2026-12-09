@@ -23,8 +23,6 @@ def vector_search(query_text: str, top_k: int = 3):
 
 
 def answer_question(question: str) -> str:
-    """Answer a question using the three most relevant incident-log chunks."""
-
     search_results = vector_search(question, top_k=3)
     context_chunks = []
     normalized_chunks = []
@@ -66,5 +64,3 @@ def answer_question(question: str) -> str:
         raise RuntimeError("Gemini returned no text for the answer")
 
     return response.text
-
-print(answer_question("What happened on host LabSZ on December 10 around 06:55:46 involving IP address 173.234.31.186?"))
