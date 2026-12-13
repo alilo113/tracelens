@@ -3,8 +3,12 @@ import asyncio
 
 from dotenv import load_dotenv
 from openai import AsyncOpenAI
-from ragas.llms import llm_factory
-from ragas.metrics.collections import Faithfulness
+
+try:
+    from ragas.llms import llm_factory  # type: ignore[import-not-found]
+    from ragas.metrics.collections import Faithfulness  # type: ignore[import-not-found]
+except ImportError as exc:
+    raise RuntimeError("Ragas is not installed. Run: pip install ragas") from exc
 
 load_dotenv()
 
