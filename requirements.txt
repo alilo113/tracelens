@@ -1,0 +1,8 @@
+fastapi
+uvicorn
+pydantic
+langchain-text-splitters
+pinecone
+python-dotenv
+google-genai
+langsmith
