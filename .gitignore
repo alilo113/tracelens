@@ -1,7 +1,6 @@
 .env
 .venv/
 data/
-
 .venv312/
 
-requirements.md
+docs/
