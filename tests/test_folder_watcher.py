@@ -161,3 +161,59 @@ def test_non_log_file_is_ignored(
 
     assert callback.calls == []
     assert not state_file.exists()
+
+
+def test_pinecone_callback_upserts_watcher_records(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rag import vector_storage
+
+    class FakeIndex:
+        def __init__(self) -> None:
+            self.upserts: list[tuple[str, list[dict[str, str]]]] = []
+
+        def upsert_records(
+            self,
+            *,
+            namespace: str,
+            records: list[dict[str, str]],
+        ) -> None:
+            self.upserts.append((namespace, records))
+
+    class FakePineconeClient:
+        def __init__(self) -> None:
+            self.index = FakeIndex()
+            self.created_indexes: list[dict[str, object]] = []
+            self.deleted_indexes: list[str] = []
+
+        def list_indexes(self) -> list[object]:
+            return []
+
+        def create_index_for_model(self, **kwargs: object) -> None:
+            self.created_indexes.append(kwargs)
+
+        def delete_index(self, name: str) -> None:
+            self.deleted_indexes.append(name)
+
+        def Index(self, name: str) -> FakeIndex:
+            assert name == vector_storage.INDEX_NAME
+            return self.index
+
+    fake_client = FakePineconeClient()
+    monkeypatch.setattr(vector_storage, "get_pinecone_client", lambda: fake_client)
+    monkeypatch.setattr(vector_storage, "_index", None)
+    records = [
+        {
+            "_id": "service.log#0000",
+            "chunked_logs": "service started",
+            "source": "service.log",
+            "source_type": "log",
+            "content_hash": "abc123",
+        }
+    ]
+
+    folder_watcher.upsert_file_chunks(Path("service.log"), records)
+
+    assert fake_client.created_indexes[0]["name"] == vector_storage.INDEX_NAME
+    assert fake_client.deleted_indexes == []
+    assert fake_client.index.upserts == [(vector_storage.NAMESPACE, records)]

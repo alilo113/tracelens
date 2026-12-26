@@ -110,6 +110,13 @@ def process_cycle(
             logger.exception("Failed to process log file %s; it will be retried", path)
 
 
+def upsert_file_chunks(path: Path, records: list[ChunkRecord]) -> None:
+    from rag.vector_storage import upsert_records
+
+    count = upsert_records(records)
+    logger.info("Upserted %d chunks from %s", count, path)
+
+
 def run_forever(
     process_file: FileProcessor,
     input_dir: Path = DEFAULT_INPUT_DIR,
@@ -127,3 +134,15 @@ def run_forever(
             logger.exception("Folder watcher cycle failed; it will be retried")
 
         time.sleep(poll_interval_seconds)
+
+
+def main() -> None:
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+    )
+    run_forever(upsert_file_chunks)
+
+
+if __name__ == "__main__":
+    main()

@@ -12,9 +12,9 @@ services:
 
   indexer:
     build: .
-    command: python rag/vector_storage.py
+    command: python -m rag.folder_watcher
     env_file:
       - .env
     volumes:
-      - ./data:/app/data:ro
-    restart: "no"
+      - ./data:/app/data
+    restart: unless-stopped

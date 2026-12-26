@@ -1,29 +1,51 @@
+import logging
 import os
 from pathlib import Path
 
 from dotenv import load_dotenv
-from pinecone import Pinecone
+from pinecone import Index, Pinecone
 
-from chunker import chunk_logs
+if __package__:
+    from .chunker import chunk_logs
+else:
+    from chunker import chunk_logs
 
 load_dotenv()
-
-pc = Pinecone(api_key=os.environ.get("PINECONE_API_KEY"))
 
 INDEX_NAME = "tracelens-index"
 NAMESPACE = "tracelens-namespace"
 FIELD_NAME = "chunked_logs"
 DATA_DIR = Path(__file__).resolve().parent.parent / "data"
+BATCH_SIZE = 96
+
+logger = logging.getLogger(__name__)
+_client: Pinecone | None = None
+_index: Index | None = None
 
 
-def initialize_and_upsert_vector_store(recreate_index: bool = True):
-    existing = [idx.name for idx in pc.list_indexes()]
+def get_pinecone_client() -> Pinecone:
+    global _client
+    if _client is None:
+        api_key = os.environ.get("PINECONE_API_KEY")
+        if not api_key:
+            raise RuntimeError("PINECONE_API_KEY is required for indexing")
+        _client = Pinecone(api_key=api_key)
+    return _client
+
+
+def get_or_create_index(recreate_index: bool = False) -> Index:
+    global _index
+    if _index is not None and not recreate_index:
+        return _index
+
+    client = get_pinecone_client()
+    existing = [index.name for index in client.list_indexes()]
     if recreate_index and INDEX_NAME in existing:
-        pc.delete_index(INDEX_NAME)
+        client.delete_index(INDEX_NAME)
         existing.remove(INDEX_NAME)
 
     if INDEX_NAME not in existing:
-        pc.create_index_for_model(
+        client.create_index_for_model(
             name=INDEX_NAME,
             cloud="aws",
             region="us-east-1",
@@ -33,23 +55,37 @@ def initialize_and_upsert_vector_store(recreate_index: bool = True):
             },
         )
 
-    index = pc.Index(INDEX_NAME)
+    _index = client.Index(INDEX_NAME)
+    return _index
 
-    records = []
-    for filename in ["incident_logs.log"]:          # add your SSH log file here too if you want it
+
+def upsert_records(records: list[dict[str, str]]) -> int:
+    if not records:
+        return 0
+
+    index = get_or_create_index()
+    for batch_number, offset in enumerate(range(0, len(records), BATCH_SIZE), start=1):
+        batch = records[offset : offset + BATCH_SIZE]
+        index.upsert_records(namespace=NAMESPACE, records=batch)
+        logger.info("Upserted batch %d: %d records", batch_number, len(batch))
+
+    return len(records)
+
+
+def initialize_and_upsert_vector_store(recreate_index: bool = False) -> str:
+    get_or_create_index(recreate_index=recreate_index)
+    records: list[dict[str, str]] = []
+    for filename in ["incident_logs.log"]:
         path = DATA_DIR / filename
         for i, doc in enumerate(chunk_logs(path)):
             records.append({
-                "_id": f"{path.stem}-{i}",           # unique per file, no collisions
+                "_id": f"{path.name}#{i:04d}",
                 FIELD_NAME: doc,
                 "source": path.name,
+                "source_type": "log",
             })
 
-    batch_size = 96
-    for i in range(0, len(records), batch_size):
-        batch = records[i : i + batch_size]
-        index.upsert_records(namespace=NAMESPACE, records=batch)
-        print(f"Upserted batch {i // batch_size + 1}: {len(batch)} records")
+    upsert_records(records)
 
     return f"Successfully upserted {len(records)} records to Pinecone!"
 
