@@ -1,6 +1,7 @@
 import hashlib
 import json
 import logging
+import re
 import time
 from collections.abc import Callable
 from pathlib import Path
@@ -15,6 +16,10 @@ DEFAULT_POLL_INTERVAL_SECONDS = 60
 
 ChunkRecord = dict[str, str]
 FileProcessor = Callable[[Path, list[ChunkRecord]], None]
+LOG_METADATA_PATTERN = re.compile(
+    r"^(?P<timestamp>\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) "
+    r"\w+ (?P<service>[^: ]+):"
+)
 
 
 def list_log_files(input_dir: Path) -> list[Path]:
@@ -70,16 +75,29 @@ def prepare_chunk_records(
     content_hash: str,
 ) -> list[ChunkRecord]:
     chunks = chunk_logs(path)
-    return [
-        {
+    records: list[ChunkRecord] = []
+    for chunk_number, chunk in enumerate(chunks):
+        record = {
             "_id": f"{relative_path}#{chunk_number:04d}",
             "chunked_logs": chunk,
             "source": relative_path,
             "source_type": "log",
             "content_hash": content_hash,
         }
-        for chunk_number, chunk in enumerate(chunks)
-    ]
+        parsed_metadata = [
+            match.groupdict()
+            for line in chunk.splitlines()
+            if (match := LOG_METADATA_PATTERN.match(line))
+        ]
+        services = {metadata["service"] for metadata in parsed_metadata}
+        timestamps = sorted(metadata["timestamp"] for metadata in parsed_metadata)
+        if services:
+            record["service"] = next(iter(services)) if len(services) == 1 else "mixed"
+        if timestamps:
+            record["timestamp_start"] = timestamps[0]
+            record["timestamp_end"] = timestamps[-1]
+        records.append(record)
+    return records
 
 
 def process_cycle(

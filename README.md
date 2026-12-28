@@ -186,19 +186,21 @@ For a changed file, reprocessed chunk IDs overwrite their previous records. The 
 
 ## Evaluation
 
-The Ragas evaluation sample is in `evals/eval.py`. It evaluates:
-
-- Faithfulness
-- Answer relevancy
-- Context precision
-
-Run it with:
+The evaluation harness separates deterministic ingestion checks from answer
+generation checks:
 
 ```sh
-python -m evals.eval
+python -m evals.run_eval --step ingestion
+python -m evals.run_eval --step answer
+python -m evals.run_eval --step all
 ```
 
-The script requires `GEMINI_API_KEY` and additional evaluation dependencies.
+Ingestion evaluation uses an in-memory index and the fixtures in
+`evals/fixtures/ingestion_cases.jsonl`; it makes no external or LLM API calls.
+Answer evaluation uses frozen context bundles in
+`evals/fixtures/answer_cases.jsonl` and requires `GEMINI_API_KEY`. Both steps
+report failures by case and stage. The older `evals/eval.py` Ragas sample is
+kept separately.
 
 ## Tests
 
