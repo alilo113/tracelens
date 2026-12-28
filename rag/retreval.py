@@ -1,18 +1,193 @@
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
+import logging
+import math
 import os
+import random
+import time
 from typing import Any
 
-from pinecone import Pinecone
 from dotenv import load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types as genai_types
 from langsmith import traceable
+from pinecone import Pinecone
 
 load_dotenv()
+
+logger = logging.getLogger(__name__)
 
 pc: Pinecone | None = None
 client: genai.Client | None = None
 
 INDEX_NAME = "tracelens-index"
 NAMESPACE = "tracelens-namespace"
+
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+GEMINI_TIMEOUT_MS = 10_000
+GEMINI_MAX_ATTEMPTS = 3
+GEMINI_INITIAL_BACKOFF_SECONDS = 0.5
+GEMINI_MAX_BACKOFF_SECONDS = 4.0
+GEMINI_DEFAULT_RETRY_AFTER_SECONDS = 30
+
+RETRYABLE_GEMINI_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
+RETRYABLE_GEMINI_STATUSES = frozenset(
+    {"RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED"}
+)
+
+
+def _load_retryable_exception_types() -> tuple[type[BaseException], ...]:
+    exception_types: list[type[BaseException]] = [TimeoutError, ConnectionError]
+    for module_name in ("httpx", "httpx2"):
+        try:
+            module = __import__(module_name)
+        except ImportError:
+            continue
+        for attr in ("TimeoutException", "NetworkError", "RemoteProtocolError"):
+            exc_type = getattr(module, attr, None)
+            if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+                exception_types.append(exc_type)
+    return tuple(exception_types)
+
+
+_RETRYABLE_NETWORK_EXCEPTIONS = _load_retryable_exception_types()
+
+
+class GeminiUnavailableError(RuntimeError):
+    """Raised when Gemini is unavailable, rate-limited, or times out after retries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: int = GEMINI_DEFAULT_RETRY_AFTER_SECONDS,
+        attempts: int = 1,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        self.attempts = attempts
+        self.status_code = status_code
+
+
+def _is_retryable_gemini_error(exc: Exception) -> bool:
+    if isinstance(exc, _RETRYABLE_NETWORK_EXCEPTIONS):
+        return True
+    if isinstance(exc, genai_errors.APIError):
+        if exc.code in RETRYABLE_GEMINI_STATUS_CODES:
+            return True
+        if isinstance(exc.status, str) and exc.status.upper() in RETRYABLE_GEMINI_STATUSES:
+            return True
+    return False
+
+
+def _extract_retry_after_seconds(exc: Exception) -> int | None:
+    if not isinstance(exc, genai_errors.APIError) or exc.response is None:
+        return None
+    headers = getattr(exc.response, "headers", None)
+    if headers is None or not hasattr(headers, "items"):
+        return None
+
+    raw_value: str | None = None
+    for key, value in headers.items():
+        if isinstance(key, str) and key.lower() == "retry-after":
+            raw_value = str(value).strip()
+            break
+    if not raw_value:
+        return None
+
+    try:
+        seconds = float(raw_value)
+    except ValueError:
+        try:
+            retry_at = parsedate_to_datetime(raw_value)
+        except (TypeError, ValueError):
+            return None
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        seconds = (retry_at - datetime.now(timezone.utc)).total_seconds()
+
+    if not math.isfinite(seconds):
+        return None
+    return max(1, math.ceil(seconds))
+
+
+def _generate_content_with_retry(
+    gemini_client: genai.Client,
+    prompt: str,
+) -> Any:
+    last_error: Exception | None = None
+    last_retry_after: int | None = None
+
+    for attempt in range(1, GEMINI_MAX_ATTEMPTS + 1):
+        try:
+            return gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+            )
+        except Exception as exc:
+            if not _is_retryable_gemini_error(exc):
+                raise
+
+            last_error = exc
+            retry_after = _extract_retry_after_seconds(exc)
+            last_retry_after = retry_after
+
+            if attempt == GEMINI_MAX_ATTEMPTS:
+                break
+
+            if retry_after is not None and retry_after > GEMINI_MAX_BACKOFF_SECONDS:
+                logger.warning(
+                    "Gemini requested Retry-After=%ss (> %ss backoff cap) on attempt %d/%d; failing fast.",
+                    retry_after,
+                    GEMINI_MAX_BACKOFF_SECONDS,
+                    attempt,
+                    GEMINI_MAX_ATTEMPTS,
+                )
+                break
+
+            if retry_after is not None:
+                delay = float(retry_after)
+            else:
+                base_delay = min(
+                    GEMINI_MAX_BACKOFF_SECONDS,
+                    GEMINI_INITIAL_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+                )
+                delay = base_delay + random.uniform(0, base_delay * 0.25)
+
+            logger.warning(
+                "Gemini API transient error on attempt %d/%d (%s: %s). Retrying in %.2fs.",
+                attempt,
+                GEMINI_MAX_ATTEMPTS,
+                type(exc).__name__,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+
+    status_code = last_error.code if isinstance(last_error, genai_errors.APIError) else None
+    retry_after_seconds = (
+        last_retry_after
+        if last_retry_after is not None
+        else GEMINI_DEFAULT_RETRY_AFTER_SECONDS
+    )
+    reason = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown error"
+    logger.error(
+        "Gemini API service unavailable after %d attempts (%s); advising retry in %ds.",
+        attempt,
+        reason,
+        retry_after_seconds,
+    )
+    raise GeminiUnavailableError(
+        (
+            f"Gemini API service unavailable after {attempt} attempt(s) due to high traffic "
+            f"or slow response. Please retry in {retry_after_seconds} seconds."
+        ),
+        retry_after_seconds=retry_after_seconds,
+        attempts=attempt,
+        status_code=status_code,
+    ) from last_error
 
 @traceable(run_type="retriever", name="vector_search")
 def vector_search(
@@ -69,7 +244,13 @@ def generate_answer_from_context(
         api_key = os.environ.get("GEMINI_API_KEY")
         if not api_key:
             raise RuntimeError("GEMINI_API_KEY is required for answer generation")
-        client = genai.Client(api_key=api_key)
+        client = genai.Client(
+            api_key=api_key,
+            http_options=genai_types.HttpOptions(
+                timeout=GEMINI_TIMEOUT_MS,
+                retry_options=genai_types.HttpRetryOptions(attempts=1),
+            ),
+        )
 
     prompt = (
         "You are diagnosing an incident strictly from log evidence.\n"
@@ -83,10 +264,7 @@ def generate_answer_from_context(
         f"Question: {question}"
     )
 
-    response = client.models.generate_content(
-        model="gemini-3.5-flash-lite",
-        contents=prompt,
-    )
+    response = _generate_content_with_retry(client, prompt)
     if response.text is None:
         raise RuntimeError("Gemini returned no text for the answer")
     return response.text

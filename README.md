@@ -10,7 +10,6 @@ It provides:
 - Source chunk IDs in prompts and answers where available
 - Incremental indexing that processes only new or changed files
 - Docker Compose services for the API and background indexer
-- Ragas-based evaluation scripts for faithfulness and retrieval quality
 
 TraceLens is intended to suggest diagnoses from available evidence; it does not perform incident remediation or change infrastructure.
 

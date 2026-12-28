@@ -1,6 +1,6 @@
-from fastapi import HTTPException, FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
-from rag.retreval import answer_question
+from rag.retreval import GeminiUnavailableError, answer_question
 
 app = FastAPI()
 
@@ -14,6 +14,16 @@ def handle_user_prompt(payload: PromptSchema):
     try:
         search_result = answer_question(question=payload.prompt)
         return {"response": search_result}
+    except GeminiUnavailableError as e:
+        raise HTTPException(
+            status_code=503,
+            detail={
+                "error": "gemini_unavailable",
+                "message": str(e),
+                "retry_after_seconds": e.retry_after_seconds,
+            },
+            headers={"Retry-After": str(e.retry_after_seconds)},
+        )
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     except Exception as e:
