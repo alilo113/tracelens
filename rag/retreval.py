@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import random
+import re
 import time
 from typing import Any
 
@@ -36,6 +37,29 @@ RETRYABLE_GEMINI_STATUSES = frozenset(
     {"RESOURCE_EXHAUSTED", "UNAVAILABLE", "DEADLINE_EXCEEDED", "INTERNAL", "ABORTED"}
 )
 
+PINECONE_MAX_ATTEMPTS = 3
+PINECONE_INITIAL_BACKOFF_SECONDS = 0.5
+PINECONE_MAX_BACKOFF_SECONDS = 4.0
+PINECONE_DEFAULT_RETRY_AFTER_SECONDS = 30
+RETRYABLE_PINECONE_STATUS_CODES = frozenset({408, 429, 500, 502, 503, 504, 529})
+
+
+class PineconeUnavailableError(RuntimeError):
+    """Raised when Pinecone remains unavailable after transient-error retries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        retry_after_seconds: int = PINECONE_DEFAULT_RETRY_AFTER_SECONDS,
+        attempts: int = 1,
+        status_code: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(1, int(retry_after_seconds))
+        self.attempts = attempts
+        self.status_code = status_code
+
 
 def _load_retryable_exception_types() -> tuple[type[BaseException], ...]:
     exception_types: list[type[BaseException]] = [TimeoutError, ConnectionError]
@@ -52,6 +76,104 @@ def _load_retryable_exception_types() -> tuple[type[BaseException], ...]:
 
 
 _RETRYABLE_NETWORK_EXCEPTIONS = _load_retryable_exception_types()
+
+
+def _load_retryable_pinecone_exception_types() -> tuple[type[BaseException], ...]:
+    exception_types: list[type[BaseException]] = [TimeoutError, ConnectionError]
+    for name in (
+        "PineconeConnectionError",
+        "PineconeTimeoutError",
+        "PineconeProtocolError",
+        "PineconeApiException",
+        "PineconeException",
+        "RateLimitException",
+        "ServiceException",
+    ):
+        exc_type = getattr(__import__("pinecone"), name, None)
+        if isinstance(exc_type, type) and issubclass(exc_type, BaseException):
+            exception_types.append(exc_type)
+    return tuple(dict.fromkeys(exception_types))
+
+
+_RETRYABLE_PINECONE_NETWORK_EXCEPTIONS = _load_retryable_pinecone_exception_types()
+
+
+def _pinecone_exception_status_code(exc: Exception) -> int | None:
+    for attr in ("status_code", "status", "code"):
+        value = getattr(exc, attr, None)
+        if isinstance(value, int):
+            return value
+        if isinstance(value, str):
+            match = re.search(r"\b([345]\d{2})\b", value)
+            if match:
+                return int(match.group(1))
+    return None
+
+
+def _is_retryable_pinecone_error(exc: Exception) -> bool:
+    if isinstance(exc, _RETRYABLE_PINECONE_NETWORK_EXCEPTIONS):
+        status_code = _pinecone_exception_status_code(exc)
+        if status_code is not None:
+            return status_code in RETRYABLE_PINECONE_STATUS_CODES
+        name = type(exc).__name__.lower()
+        if any(token in name for token in ("timeout", "connection", "protocol", "service", "rate")):
+            return True
+        if not isinstance(exc, (TimeoutError, ConnectionError)):
+            return True
+
+    status_code = _pinecone_exception_status_code(exc)
+    if status_code in RETRYABLE_PINECONE_STATUS_CODES:
+        return True
+
+    return bool(re.search(
+        r"\b(429|500|502|503|504|529)\b|too many requests|rate.?limit|"
+        r"service unavailable|temporarily unavailable|timed ?out|timeout|"
+        r"connection (?:reset|refused|error)|deadline exceeded",
+        str(exc),
+        re.IGNORECASE,
+    ))
+
+
+def _search_pinecone_with_retry(search):
+    last_error: Exception | None = None
+    for attempt in range(1, PINECONE_MAX_ATTEMPTS + 1):
+        try:
+            return search()
+        except Exception as exc:
+            if not _is_retryable_pinecone_error(exc):
+                raise
+            last_error = exc
+            if attempt == PINECONE_MAX_ATTEMPTS:
+                break
+
+            base_delay = min(
+                PINECONE_MAX_BACKOFF_SECONDS,
+                PINECONE_INITIAL_BACKOFF_SECONDS * (2 ** (attempt - 1)),
+            )
+            delay = base_delay + random.uniform(0, base_delay * 0.25)
+            logger.warning(
+                "Pinecone retrieval transient error on attempt %d/%d (%s: %s). Retrying in %.2fs.",
+                attempt,
+                PINECONE_MAX_ATTEMPTS,
+                type(exc).__name__,
+                exc,
+                delay,
+            )
+            time.sleep(delay)
+
+    status_code = _pinecone_exception_status_code(last_error) if last_error is not None else None
+    reason = f"{type(last_error).__name__}: {last_error}" if last_error else "unknown error"
+    logger.error(
+        "Pinecone retrieval unavailable after %d attempts (%s); advising worker retry.",
+        attempt,
+        reason,
+    )
+    raise PineconeUnavailableError(
+        f"Pinecone retrieval unavailable after {attempt} attempt(s). Please retry.",
+        retry_after_seconds=PINECONE_DEFAULT_RETRY_AFTER_SECONDS,
+        attempts=attempt,
+        status_code=status_code,
+    ) from last_error
 
 
 class GeminiUnavailableError(RuntimeError):
@@ -211,7 +333,9 @@ def vector_search(
     if filters is not None:
         search_args["filter"] = filters
 
-    return pc.index(INDEX_NAME).search(**search_args)
+    return _search_pinecone_with_retry(
+        lambda: pc.index(INDEX_NAME).search(**search_args)
+    )
 
 
 def assemble_context(context_chunks: list[dict[str, Any]]) -> str:

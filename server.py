@@ -7,7 +7,7 @@ app = FastAPI()
 class PromptSchema(BaseModel):
     prompt: str = Field(..., min_length=1)
 
-@app.post("/")
+@app.post("/ask")
 def handle_user_prompt(payload: PromptSchema):
     if not payload.prompt.strip():
         raise HTTPException(status_code=400, detail="prompt must be a non-empty string")
