@@ -7,7 +7,7 @@ project_root = str(Path(__file__).resolve().parent.parent)
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
-# @tool
+@tool
 def rag_tool(question: str) -> str:
     """Answer a question using the existing TraceLens RAG retrieval and generation pipeline."""
     if not isinstance(question, str) or not question.strip():
